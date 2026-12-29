@@ -156,7 +156,9 @@ class Folder:
 # ---------------------------------------------------------------- the decision
 
 class Decision:
-    def __init__(self, code, reason, evidence):
+    def __init__(self, code, reason, evidence, explains=(), own_funds=False):
+        self.explains = set(explains)  # every transaction the documents account for (evidence shows only a few)
+        self.own_funds = own_funds     # money in the customer's own name is accounted for too
         self.code = code
         self.verdict = VERDICT_OF[code]
         self.reason = reason
@@ -215,6 +217,9 @@ class Case:
                 seen.add(t["transaction_id"])
                 out.append(t)
         return out
+
+    def is_own(self, t):
+        return bool(norm(self.name)) and norm(t.get("counterparty_name")) == norm(self.name)
 
     def chats(self):
         return [d for d in self.docs_of("support_chat")]
@@ -299,12 +304,17 @@ def control_rows(case, person):
 
 
 def resolve_list(case, a):
-    """Returns ('LISTED'|'DIFFERENT'|'UNKNOWN', facts, evidence)."""
+    """Returns ('LISTED'|'DIFFERENT'|'UNKNOWN', facts, evidence). Every payment on the alert counts; the worst answer wins."""
+    ids = [t for t in a.get("transaction_ids", []) if t in case.F.txns] or [None]
+    return min((resolve_payment(case, a, t) for t in ids), key=lambda r: ("LISTED", "UNKNOWN", "DIFFERENT").index(r[0]))
+
+
+def resolve_payment(case, a, txn_id):
     m = a.get("measured", {})
     entry_id = m.get("list_entry")
     entry = case.F.list_entries.get(entry_id, {})
     matched_on = (m.get("matched_on") or "").lower()
-    pay = case.F.txns.get(a["transaction_ids"][0]) if a.get("transaction_ids") else None
+    pay = case.F.txns.get(txn_id)
     pay_date = iso(pay["booked_at"]) if pay else None
     list_name = entry.get("name", "")
     ev = [entry_id] + list(a.get("transaction_ids", []))
@@ -362,19 +372,24 @@ def resolve_list(case, a):
             return "DIFFERENT", "the counterparty only shares a registered address with internal list entry %s (%s); register %s shows a different company" % (
                 entry_id, list_name, reg["doc_id"]), ev + [reg["doc_id"]]
 
-    # Name match: a document giving the counterparty's date of birth settles it.
+    # Name match: a document giving the counterparty's date of birth settles it. The same date anywhere beside the name's
+    # document confirms the match. A different date clears it only when it is written right after the listed person's own name
+    # (not a relative's or the customer's) and the customer did not write the document.
     ldob = entry.get("date_of_birth")
-    for d in case.docs:
-        if norm(list_name) and norm(list_name) in norm(d["text"]):
-            mm = re.search(r"(?:born(?:\s+on)?|DOB:?|date of birth:?)\s*(\d{1,2}\s+[A-Za-z]+\s+\d{4})", d["text"], re.I)
-            if mm and ldob:
-                dob = parse_date(mm.group(1))
-                if dob and dob.isoformat() != ldob:
-                    return "DIFFERENT", "%s (%s) gives %s's date of birth as %s, but internal list entry %s gives %s" % (
-                        d["doc_id"], d["type"].replace("_", " "), list_name, mm.group(1), entry_id, ldob), ev + [d["doc_id"]]
-                if dob and dob.isoformat() == ldob:
-                    return "LISTED", "%s (%s) gives %s's date of birth as %s, the same as internal list entry %s" % (
-                        d["doc_id"], d["type"].replace("_", " "), list_name, mm.group(1), entry_id), ev + [d["doc_id"]]
+    born = r"(?:born(?:\s+on)?|DOB:?|date of birth:?)\s*(\d{1,2}\s+[A-Za-z]+\s+\d{4})"
+    named = [d for d in case.docs if ldob and norm(list_name) and norm(list_name) in norm(d["text"])]
+    for d in named:
+        for given in re.findall(born, d["text"], re.I):
+            dob = parse_date(given)
+            if dob and dob.isoformat() == ldob:
+                return "LISTED", "%s (%s) gives %s's date of birth as %s, the same as internal list entry %s" % (
+                    d["doc_id"], d["type"].replace("_", " "), list_name, given, entry_id), ev + [d["doc_id"]]
+    beside = r"\b" + r"\s+".join(map(re.escape, list_name.split())) + r"\W{1,5}(?:(?:was|is)\s+)?" + born
+    for d in named:
+        mm = re.search(beside, d["text"], re.I)
+        if mm and parse_date(mm.group(1)) and d["type"] not in ("support_chat", "customer_letter", "customer_email"):
+            return "DIFFERENT", "%s (%s) gives %s's date of birth as %s, but internal list entry %s gives %s" % (
+                d["doc_id"], d["type"].replace("_", " "), list_name, mm.group(1), entry_id, ldob), ev + [d["doc_id"]]
     return "UNKNOWN", "%s %s matched internal list entry %s (%s) on %s only, and nothing on file confirms or rules out that it is the same party" % (
         "A payment of" if pay and pay["direction"] == "out" else "A receipt of", gbp(pay["amount_gbp"]) if pay else "",
         entry_id, list_name, matched_on or "one detail"), ev
@@ -522,8 +537,21 @@ def explain(c):
     s = c.summary()
     D = c.docs_of
 
-    def close(code, reason, *ev):
-        return Decision(code, reason, c.ev(*ev))
+    def close(code, reason, *ev, explains=None, own_funds=False):
+        """explains: the transactions the documents account for, when that is not simply every transaction cited."""
+        if explains is None:
+            explains = [x for g in ev for x in g if x in c.F.txns]
+        return Decision(code, reason, c.ev(*ev), explains, own_funds)
+
+    def dated_by(doc, txns):
+        """The document existed before the activity it is meant to explain."""
+        when = parse_date(doc["f"].get("dated", ""))
+        return bool(when and txns) and all(when <= iso(t["booked_at"]) for t in txns)
+
+    def alerted(rule):
+        return [c.F.txns[t] for a in c.alerts if a["rule_id"] == rule for t in a.get("transaction_ids", []) if t in c.F.txns]
+
+    ids = lambda txns: [t["transaction_id"] for t in txns]
 
     # Documented one-off events: the document amount must match a transaction.
     for types, what in ((("vehicle_sale_receipt", "sale_receipt"), "a sale receipt"),
@@ -571,7 +599,8 @@ def explain(c):
                          "Booking confirmation %s shows %s collecting for a group trip for %s travellers, %s in total. "
                          "The %s paid out on %s matches it, so the many small payments in were the travellers' shares." % (
                              bk[0]["doc_id"], first, trav, bk[0]["f"].get("price", ""), gbp(hits[0]["amount_gbp"]), hits[0]["booked_at"][:10]),
-                         [bk[0]["doc_id"]], [t["transaction_id"] for t in hits], c.alert_txn_ids)
+                         [bk[0]["doc_id"]], [t["transaction_id"] for t in hits], c.alert_txn_ids,
+                         explains=ids(hits + alerted("TM02") + alerted("TM04")))
 
     recs = D("cash_collection_reports", "cash_reconciliation", "takings_book", "management_accounts")
     if recs and not D("staff_note"):
@@ -673,7 +702,15 @@ def explain(c):
 
     invs = D("supplier_invoices", "supplier_invoice", "contract_schedule", "invoice", "purchase_order", "supply_contract")
     if invs and not c.has("TM22"):
-        outs = [t for d in invs for t in c.matching_txns(d, "out")]
+        paid = [(d, t) for d in invs for t in c.matching_txns(d, "out")]
+        outs = [t for d, t in paid if norm(t["counterparty_name"]) and " %s " % norm(t["counterparty_name"]) in " %s " % norm(d["text"])]
+        if paid and not outs:
+            d0, t0 = paid[0]
+            return Decision("ESC_INVOICE_MISMATCH",
+                            "%s matches the %s paid on %s, but the money went to %s, which the document does not name. "
+                            "A payment to someone other than the invoiced supplier can be invoice redirection fraud, so the invoice does not support it." % (
+                                d0["doc_id"], gbp(t0["amount_gbp"]), t0["booked_at"][:10], t0["counterparty_name"] or "an unnamed payee"),
+                            c.ev([d["doc_id"] for d, _ in paid], [t["transaction_id"] for _, t in paid], c.alert_txn_ids))
         if outs:
             rvf = D("reverification_record")
             return close("RETURNING_CUSTOMER" if (c.has("TM07") and rvf) else "INVOICE_MATCHES",
@@ -682,7 +719,8 @@ def explain(c):
                              ", ".join("%s on %s" % (gbp(t["amount_gbp"]), t["booked_at"][:10]) for t in outs[:4]),
                              "Re-verification record %s confirms the same directors resumed trading with their earlier supplier." % rvf[0]["doc_id"] if (c.has("TM07") and rvf)
                              else "The payments go to the invoiced supplier, which explains %s." % s),
-                         c.doc_ids(invs), c.doc_ids(rvf), [t["transaction_id"] for t in outs])
+                         c.doc_ids(invs), c.doc_ids(rvf), [t["transaction_id"] for t in outs],
+                         own_funds=c.cust.get("kind") == "business")
         if c.has("TM03", "TM06", "TM01"):
             # Near miss: an invoice amount within 1% of a payment but not exact (e.g. currency rounding).
             # Never a CLOSE (amounts must match to the penny); ask for the corrected invoice instead of escalating.
@@ -704,10 +742,15 @@ def explain(c):
     red = D("redundancy_letter")
     if red and c.has("TM10"):
         em = D("customer_email")
+        if not dated_by(red[0], [t for t in alerted("TM10") if t["direction"] == "in"]):
+            return Decision("RFI_PURPOSE_DOCUMENTS",
+                            "Redundancy letter %s is not dated before the early sale of fund units (%s), so it does not explain it. "
+                            "Ask %s why they sold early, with supporting documents." % (red[0]["doc_id"], c.alert_amounts_text(c.alert("TM10")), first),
+                            c.ev([red[0]["doc_id"]], c.alert_txn_ids))
         return close("DOCUMENTED_EVENT",
                      "Redundancy letter %s and the customer's email %s explain why %s sold fund units early: they lost their job and need the money for living costs. "
                      "The early redemption (%s) has a documented reason." % (red[0]["doc_id"], ", ".join(c.doc_ids(em)) or "on file", first, c.alert_amounts_text(c.alert("TM10"))),
-                     [red[0]["doc_id"]], c.doc_ids(em), c.alert_txn_ids)
+                     [red[0]["doc_id"]], c.doc_ids(em), c.alert_txn_ids, explains=ids(alerted("TM10")))
 
     em = [d for d in D("customer_email") if re.search(r"in error|by mistake|mistake|accidentally|mistakenly", d["text"], re.I)]
     if em and c.has("TM02"):
@@ -720,9 +763,11 @@ def explain(c):
                          [em[0]["doc_id"]], c.doc_ids(D("bank_statement")), [t["transaction_id"] for t in hits])
 
     letter = [d for d in D("customer_letter") if re.search(r"relocat|moved to", d["text"], re.I)]
-    if letter and c.has("TM06") and not D("bank_statement"):
+    held = [d for d in D("bank_statement") if norm(first) and norm(first) in norm(d["f"].get("account holder", "") + " " + d["f"].get("account holders", ""))]
+    abroad = alerted("TM06")
+    if letter and c.has("TM06") and not (held and dated_by(letter[0], abroad) and all(c.is_own(t) for t in abroad)):
         return Decision("RFI_COUNTERPARTY_DETAILS",
-                        "Letter %s from %s says the account abroad is their own, but no statement on file shows they hold it. "
+                        "Letter %s from %s says they moved abroad, but the file does not show that these payments went to an account they hold there after the letter. "
                         "Ask %s for a statement of that account in their name before treating the higher-risk-country withdrawals (%s) as their own." % (
                             letter[0]["doc_id"], first, first, c.alert_amounts_text(c.alert("TM06"))),
                         c.ev([letter[0]["doc_id"]], c.alert_txn_ids))
@@ -731,16 +776,23 @@ def explain(c):
                      "Letter %s from %s says they moved abroad for a new job and asks for withdrawals to go to their own account there. "
                      "The higher-risk-country withdrawals (%s) follow the customer's own documented instructions." % (
                          letter[0]["doc_id"], first, c.alert_amounts_text(c.alert("TM06"))),
-                     [letter[0]["doc_id"]], c.doc_ids(D("bank_statement")), c.alert_txn_ids)
+                     [letter[0]["doc_id"]], c.doc_ids(D("bank_statement")), c.alert_txn_ids, explains=ids(abroad))
 
     emp = D("employment_contract")
     if emp and c.has("TM06", "TM01"):
-        own_stm = [d for d in D("bank_statement") if norm(first) and norm(first) in norm(d["f"].get("account holder", "") + " " + d["f"].get("account holders", ""))]
+        own_stm = held
+        pay = [t for t in c.alert_txns if dated_by(emp[0], [t]) and (
+            (own_stm and c.is_own(t)) or (t["direction"] == "in" and norm(t["counterparty_name"]) and " %s " % norm(t["counterparty_name"]) in " %s " % norm(emp[0]["text"]) and not c.is_own(t)))]
+        if not pay:
+            return Decision("RFI_SOURCE_OF_FUNDS",
+                            "Employment contract %s is on file, but the payments behind the alerts (%s) did not come from that employer or from an account shown to be %s's own. "
+                            "Ask %s who sent the money and for proof, such as payslips or a statement of the sending account." % (emp[0]["doc_id"], s, first, first),
+                            c.ev([emp[0]["doc_id"]], c.alert_txn_ids))
         return close("OWN_ACCOUNT" if own_stm else "WITHIN_PROFILE",
                      "Employment contract %s shows %s works abroad for the employer paying in%s. "
                      "The payments behind the alerts (%s) fit this documented employment." % (
                          emp[0]["doc_id"], first, ", and statement %s shows the money came from the customer's own account there" % own_stm[0]["doc_id"] if own_stm else "", s),
-                     [emp[0]["doc_id"]], c.doc_ids(D("bank_statement")), c.alert_txn_ids)
+                     [emp[0]["doc_id"]], c.doc_ids(D("bank_statement")), c.alert_txn_ids, explains=ids(pay))
 
     rvf = D("reverification_record")
     if rvf and c.has("TM07"):
@@ -756,7 +808,9 @@ def explain(c):
                      "The reactivation (%s) is a verified customer resuming use of the account." % (
                          rvf[0]["doc_id"], first,
                          ", and statement %s shows the money came from the customer's own account" % stm[0]["doc_id"] if stm else "", s),
-                     [rvf[0]["doc_id"]], c.doc_ids(stm), c.alert_txn_ids)
+                     [rvf[0]["doc_id"]], c.doc_ids(stm), c.alert_txn_ids,
+                     # An identity check before the activity settles the dormancy alert; where larger sums came from (TM01) needs more.
+                     explains=ids([t for d in stm for t in c.matching_txns(d, "in")] + [t for t in c.alert_txns if dated_by(rvf[0], [t]) and (c.is_own(t) or not c.has("TM01"))]))
 
     # Cash paid back in after a withdrawal: the history must show that withdrawal.
     if c.has("TM05") and re.search(r"withdrew|paid the cash back|cash back", c.chat_text()):
@@ -794,8 +848,27 @@ def explain(c):
                      "This explains %s%s." % (
                          ", ".join(c.doc_ids(stm)), first, ", ".join("%s on %s" % (gbp(t["amount_gbp"]), t["booked_at"][:10]) for t in hits[:3]) or "matching transfers",
                          s, ", below the %g times own-account limit" % c.F.own_account_rfi_multiple if a1 else ""),
-                     c.doc_ids(stm), [t["transaction_id"] for t in hits])
+                     c.doc_ids(stm), [t["transaction_id"] for t in hits], own_funds=True)
     return None
+
+
+# Each payment on these alerts is a concern by itself, so a CLOSE must account for all of them.
+EVERY_PAYMENT = ("TM03", "TM05", "TM06", "TM08", "TM10")
+
+
+def open_rules(c, explains, own_funds=False):
+    """Alert rules the documents do not account for. The other rules ask where money came from and also list everyday spending,
+    so for those only money in that is bigger than anything documented counts as open.
+    ponytail: a large payment out on a volume alert alone (TM01, TM02, TM04, TM07) is not chased, because regular suppliers
+    and rent look the same there. Compare with the payee's history if that matters."""
+    top = max((c.F.txns[t]["amount_gbp"] for t in explains), default=0)
+    out = set()
+    for a in c.alerts:
+        left = [c.F.txns[t] for t in a.get("transaction_ids", []) if t in c.F.txns and t not in explains]
+        if a["rule_id"] != "TM22" and any(
+                a["rule_id"] in EVERY_PAYMENT or (t["direction"] == "in" and t["amount_gbp"] > top and not (own_funds and c.is_own(t))) for t in left):
+            out.add(a["rule_id"])
+    return out
 
 
 # ---------------------------------------------------------------- fallback: no explanation, no suspicion -> RFI
@@ -979,12 +1052,14 @@ def decide_inner(c):
     d = explain(c)
     if d and d.verdict == "ESCALATE":
         return d
+    if d and d.verdict == "CLOSE":
+        still_open = open_rules(c, d.explains, d.own_funds)
+        if still_open:
+            d = fallback_rules(c, still_open)
     # TM22 must be settled separately: a CLOSE on other grounds still needs the list match ruled out.
     if c.has("TM22"):
-        for a in c.alerts:
-            if a["rule_id"] != "TM22":
-                continue
-            st, facts, ev = resolve_list(c, a)
+        # Every list alert counts: one still unknown is settled before any that is cleared.
+        for st, facts, ev in sorted((resolve_list(c, a) for a in c.alerts if a["rule_id"] == "TM22"), key=lambda r: r[0] != "UNKNOWN"):
             if st == "UNKNOWN":
                 return Decision("RFI_COUNTERPARTY_DETAILS",
                                 "%s. Nothing else on file is concerning. Ask %s for the counterparty's full name, date of birth or company number and what the payment was for." % (facts, c.name),
@@ -994,8 +1069,9 @@ def decide_inner(c):
                 if d and d.verdict != "CLOSE":
                     return d
                 others = [r for r in c.rules if r != "TM22"]
-                if d is None and others and not inv:
-                    return fallback_rules(c, others)
+                still_open = open_rules(c, {t["transaction_id"] for x in inv for t in c.matching_txns(x)}) if inv else others
+                if d is None and still_open:
+                    return fallback_rules(c, still_open)
                 return Decision("LIST_MATCH_DIFFERENT_PARTY",
                                 "The list match is a different party: %s. %s" % (
                                     facts, "%s matches the amount and counterparty of the payment, so it has an ordinary documented purpose." % ", ".join(c.doc_ids(inv)) if inv

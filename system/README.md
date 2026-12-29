@@ -30,6 +30,8 @@ For every case in `cases.jsonl`:
    | Unrelated third parties fund the client and the money passes straight through | `ESC_THIRD_PARTY_FUNDING` |
 
 2. **Explanations → CLOSE**, but only when a document on file matches the money. The amount must equal a transaction behind the alerts to the penny, and payee and date are checked where the document gives them. A document type alone never closes a case. A document whose amount doesn't match gives an RFI, or `ESC_INVOICE_MISMATCH` for invoices.
+   - **Every alert must be accounted for.** On TM03, TM05, TM06, TM08 and TM10 the documents must cover every payment. On the volume rules (TM01, TM02, TM04, TM07), which also list everyday spending, money in that is larger than anything documented keeps the case open. A large payment out on a volume alert alone is not chased.
+   - **Links are checked.** An invoice counts only for a payment to a payee it names. A redundancy or relocation letter, employment contract or identity check must be dated before the activity, and the money must involve that employer or the customer's own account.
    - **Documented events** → `DOCUMENTED_EVENT`: sale receipts, estate letters, insurance settlements, settlement agreements, property completion statements, ISA cancellations, deposit returns, loan agreement plus dealer invoice, redundancy letter plus sale request.
    - **Business and payment records:**
      - Group bookings → `COLLECTION_DOCUMENTED`.
@@ -45,7 +47,7 @@ For every case in `cases.jsonl`:
      - Relocation letters and employment contracts → `WITHIN_PROFILE`.
      - Cash paid back in, matched to an earlier cash withdrawal of the same amount → `WITHIN_PROFILE`.
    - **Own-account limit** (read from POLICY.md): own-account transfers at 5× the declared baseline or more → `RFI_UPDATED_PROFILE`, not CLOSE.
-   - **TM22** must be settled on its own before any CLOSE. The listed person must have resigned or ceased before the payment, or a register must name other officers for an address match, or a document must give a different date of birth. That gives `LIST_MATCH_DIFFERENT_PARTY`.
+   - **TM22** must be settled on its own before any CLOSE. The listed person must have resigned or ceased before the payment, or a register must name other officers for an address match, or a document must give a different date of birth. That gives `LIST_MATCH_DIFFERENT_PARTY`. Every payment on every TM22 alert is checked. A different date of birth counts only when it stands beside the listed person's own name in a document the customer did not write.
 3. **Otherwise → RFI.** The code and the request come from the rule still open:
    - Third party or corridor → `RFI_COUNTERPARTY_DETAILS`.
    - Rapid movement or many payers → `RFI_PURPOSE_DOCUMENTS`.
@@ -67,6 +69,7 @@ The policy profile (higher-risk countries, own-account multiple) is parsed from 
 | Same answer every run | `system/repro.sh <folder>` | 5 of 5 identical SHA-256 per institution (bank `131c90bd…`, emoney `94c2f7e2…`, investment `a77d962d…`, payments_fx `de888fe3…`) |
 | No memorising | `python tests/perturb_test.py <folder>` | Renumber every ID and shuffle every record file: **0 of 4,000** verdicts or codes change |
 | CLOSE rests on its evidence | `python tests/counterfactual_test.py <folder> <out>` | Delete each CLOSE's cited documents: **2,000 of 2,000** stop being CLOSE |
+| No wrongful closes on known attacks | `python tests/test_wrongful_close.py` | 15 made-up attack cases, none closed; the 8 genuine twins all close |
 | Verdict mix | | Each institution: 500 CLOSE, 250 RFI, 250 ESCALATE |
 | **Blind gold sample** | `python tests/score.py <labels> output/*.jsonl` | An independent labeller (a fresh session that never saw this code) labelled 60 cases, 15 per institution, from the brief and POLICY.md only. **60/60 verdicts agree, 0 wrongful closes, 31/31 closable cases closed** (no extra work for analysts), cost per case 0.00 vs 2.12 for escalating everything. Reason codes agree on 58/60 |
 | **Adversarial test set** | 120 independent cases from real typologies with new wording | 0 wrongful closes, 90/120 verdicts agree, cost per case 0.74 vs 1.73 for escalating everything |
