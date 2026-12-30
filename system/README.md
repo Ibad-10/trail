@@ -66,7 +66,7 @@ The policy profile (higher-risk countries, own-account multiple) is parsed from 
 | Check | Command | Result |
 |---|---|---|
 | Valid output | `python system/validate.py <folder> <out>` | 0 errors in all 4 institutions |
-| Same answer every run | `system/repro.sh <folder>` | 5 of 5 identical SHA-256 per institution (bank `a423f55e…`, emoney `82a30b02…`, investment `6a5cc309…`, payments_fx `029b6745…`) |
+| Same answer every run | `system/repro.sh <folder>` | 5 of 5 identical SHA-256 per institution (bank `6a81bb84…`, emoney `9a223870…`, investment `6a5cc309…`, payments_fx `b91d22bd…`) |
 | No memorising | `python tests/perturb_test.py <folder>` | Renumber every ID and shuffle every record file: **0 of 4,000** verdicts or codes change |
 | CLOSE rests on its evidence | `python tests/counterfactual_test.py <folder> <out>` | Delete each CLOSE's cited documents: **2,000 of 2,000** stop being CLOSE |
 | Single engine behaviours | `python tests/test_engine.py` | A bad date escalates instead of stopping the run, innocent words do not escalate, and reasons quote the words they rest on |

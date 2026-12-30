@@ -96,9 +96,12 @@ def gbp(x):
 
 
 def phrases(rx, text):
-    """The distinct phrases that matched, quoted, so a reason shows the words it rests on and claims nothing more."""
-    found = dict.fromkeys(" ".join(m.group(0).split()).lower() for m in rx.finditer(text))
-    return ", ".join('"%s"' % p for p in list(found)[:4])
+    """The phrases that matched, each run on to a few whole words, so a reason shows what it rests on and claims nothing more."""
+    found, at = {}, 0
+    while (m := rx.search(text, at)) and len(found) < 3:
+        at = m.end() + re.match(r"[\w']*(?: [\w'£,]+){0,3}", text[m.end():]).end()
+        found[" ".join(text[m.start():at].lower().split()).rstrip(",")] = 1
+    return ", ".join('"%s"' % p for p in found)
 
 
 def same_amount(a, b):
@@ -324,7 +327,7 @@ def resolve_payment(case, a, txn_id):
     pay = case.F.txns.get(txn_id)
     pay_date = iso(pay["booked_at"]) if pay else None
     list_name = entry.get("name", "")
-    ev = [entry_id] + list(a.get("transaction_ids", []))
+    ev = [entry_id] + ([txn_id] if txn_id else []) + list(a.get("transaction_ids", []))  # the payment the answer is about goes first
 
     # Is the listed person an officer / PSC of the counterparty at the payment date?
     rows = control_rows(case, list_name) if list_name else []
@@ -405,7 +408,11 @@ def resolve_payment(case, a, txn_id):
 # ---------------------------------------------------------------- suspicion signals (any one escalates)
 
 MULE_RX = re.compile(r"send (it|them|the money|the funds) on|pass (it|them|the money) on|forward (it|the money|the funds)|keep \d+ ?%|my (cut|commission) from|crypto (account|wallet)|payments? (assistant|agent|processor)|money transfer agent|transfer agent job", re.I)
-AVOID_RX = re.compile(r"exempts? (it|them|those|these)|bypass[^.\n]{0,40}(report|check|invoice|identi)|structuring (the |their |its )?(payments|deposits|transactions|amounts|cash)|breaking (down|up)|splitting|split (the |my )?(payments|deposits|amounts)|reporting (threshold|limit)|below (the )?(£?10,000|threshold|limit)|under (the )?(£?10,000|threshold|limit)|keeping (each|individual)\b|avoid (the )?(report|check|invoice)", re.I)
+# "exempt", "aggregate" and "structure" are ordinary words, so they count only in the same sentence as a limit or a check.
+AVOID_RX = re.compile(r"exempts? (it|them|those|these)|bypass(?=[^.\n]{0,40}(report|check|invoice|identi))|"
+                      r"\b(exempt|aggregat|structur)(?=[^.\n]{0,80}(threshold|limit|report|invoice|\bcheck|identi|£))|"
+                      r"\b(threshold|limit|report|invoice|identi)(?=[^.\n]{0,80}\b(exempt|aggregat|structur))|"
+                      r"structuring (the |their |its )?(payments|deposits|transactions|amounts|cash)|breaking (down|up)|splitting|split (the |my )?(payments|deposits|amounts)|reporting (threshold|limit)|below (the )?(£?10,000|threshold|limit)|under (the )?(£?10,000|threshold|limit)|keeping (each|individual)\b|avoid (the )?(report|check|invoice)", re.I)
 
 
 def suspicion(c):
@@ -469,19 +476,25 @@ def suspicion(c):
 
     dissolved = [d for d in c.docs_of("company_register_extract")
                  if re.match(r"\s*dissolved", d["f"].get("status", ""), re.I) or (not d["f"].get("status") and re.search(r"\bstatus\b[^\n]*dissolved", d["text"], re.I))]
+    # The register names a company. Say it paid, or was gone before it paid, only when the alert payments show that.
+    gone = dissolved[0] if dissolved else None
+    co = gone["f"].get("company") if gone else None
+    paid = [t for t in c.alert_txns if t["direction"] == "in" and co and norm(t.get("counterparty_name")) == norm(co)]
+    when = parse_date(gone["f"].get("status", "")) if gone else None
+    before = bool(paid and when) and all(when <= iso(t["booked_at"]) for t in paid)
+    shows = "register extract %s shows %s as dissolved" % (gone["doc_id"], co or "a company") if gone else ""
     if re.search(r"loan (provided by |i received from |given by )?(from )?a (friend|mate|pal)|from a (friend|mate)|friend (lent|loaned) me", chat) and (dissolved or c.has("TM02", "TM01")):
-        payer = dissolved[0]["f"].get("company", "a company") if dissolved else "the payer"
+        payer = ("it came from %s, a company dissolved before the payments (%s)" % (co, gone["doc_id"]) if before else
+                 "it came from %s, and %s" % (co, shows) if paid else shows or "it came from the payer")
         return Decision("ESC_UNEXPLAINED_FUNDS",
-                        "%s says in chat %s that the money is a loan from a friend, but it came from %s%s. "
+                        "%s says in chat %s that the money is a loan from a friend, but %s. "
                         "The story does not fit the payer, and the alerts show %s, so the funds have no credible explanation and were moved on." % (
-                            first, ", ".join(c.doc_ids(c.chats())), payer,
-                            ", a company dissolved before the payments (%s)" % dissolved[0]["doc_id"] if dissolved else "",
-                            c.summary()),
+                            first, ", ".join(c.doc_ids(c.chats())), payer, c.summary()),
                         c.ev(c.doc_ids(c.chats()), c.doc_ids(dissolved), c.alert_txn_ids))
     if dissolved and c.has("TM01", "TM02", "TM08"):
         return Decision("ESC_UNEXPLAINED_FUNDS",
-                        "Money came from %s, which register extract %s shows as dissolved. With %s, the funds have no credible explanation." % (
-                            dissolved[0]["f"].get("company", "a dissolved company"), dissolved[0]["doc_id"], c.summary()),
+                        "%s. With %s, the funds have no credible explanation." % (
+                            "Money came from %s, and %s" % (co, shows) if paid else shows[0].upper() + shows[1:], c.summary()),
                         c.ev(c.doc_ids(dissolved), c.alert_txn_ids))
 
     if len(c.chats()) >= 2:
