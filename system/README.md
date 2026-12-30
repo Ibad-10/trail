@@ -66,9 +66,10 @@ The policy profile (higher-risk countries, own-account multiple) is parsed from 
 | Check | Command | Result |
 |---|---|---|
 | Valid output | `python system/validate.py <folder> <out>` | 0 errors in all 4 institutions |
-| Same answer every run | `system/repro.sh <folder>` | 5 of 5 identical SHA-256 per institution (bank `131c90bd…`, emoney `94c2f7e2…`, investment `a77d962d…`, payments_fx `de888fe3…`) |
+| Same answer every run | `system/repro.sh <folder>` | 5 of 5 identical SHA-256 per institution (bank `6a81bb84…`, emoney `9a223870…`, investment `6a5cc309…`, payments_fx `b91d22bd…`) |
 | No memorising | `python tests/perturb_test.py <folder>` | Renumber every ID and shuffle every record file: **0 of 4,000** verdicts or codes change |
 | CLOSE rests on its evidence | `python tests/counterfactual_test.py <folder> <out>` | Delete each CLOSE's cited documents: **2,000 of 2,000** stop being CLOSE |
+| Single engine behaviours | `python tests/test_engine.py` | A bad date escalates instead of stopping the run, innocent words do not escalate, and reasons quote the words they rest on |
 | No wrongful closes on known attacks | `python tests/test_wrongful_close.py` | 15 made-up attack cases, none closed; the 8 genuine twins all close |
 | Verdict mix | | Each institution: 500 CLOSE, 250 RFI, 250 ESCALATE |
 | **Blind gold sample** | `python tests/score.py <labels> output/*.jsonl` | An independent labeller (a fresh session that never saw this code) labelled 60 cases, 15 per institution, from the brief and POLICY.md only. **60/60 verdicts agree, 0 wrongful closes, 31/31 closable cases closed** (no extra work for analysts), cost per case 0.00 vs 2.12 for escalating everything. Reason codes agree on 58/60 |
