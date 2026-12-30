@@ -27,7 +27,7 @@ export function TopBar() {
   }, [data, q]);
   const toggleTheme = () => {
     const d = document.documentElement.classList.toggle("dark");
-    try { localStorage.setItem("ct-theme", d ? "dark" : "light"); } catch {}
+    try { localStorage.setItem("trail-theme", d ? "dark" : "light"); } catch {}
   };
   return (
     <header className="sticky top-0 z-20 flex h-14 items-center gap-2 border-b bg-background/85 px-3 backdrop-blur md:px-5">

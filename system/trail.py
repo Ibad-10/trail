@@ -95,6 +95,12 @@ def gbp(x):
     return "£{:,.2f}".format(x)
 
 
+def phrases(rx, text):
+    """The distinct phrases that matched, quoted, so a reason shows the words it rests on and claims nothing more."""
+    found = dict.fromkeys(" ".join(m.group(0).split()).lower() for m in rx.finditer(text))
+    return ", ".join('"%s"' % p for p in list(found)[:4])
+
+
 def same_amount(a, b):
     return abs(a - b) < 0.005
 
@@ -258,7 +264,8 @@ class Case:
         return gbp(tot) if len(ts) > 1 else "%s on %s" % (gbp(tot), ts[0]["booked_at"][:10])
 
     def ev(self, *groups, limit_txns=6):
-        """Evidence list: documents first, then list entries, then transactions. Deterministic order."""
+        """Evidence list: documents first, then list entries, then transactions. Deterministic order.
+        Pass the transactions that decided the case before the supporting ones: the limit drops the last."""
         docs, lists, txns = [], [], []
         for g in groups:
             for x in (g if isinstance(g, (list, tuple)) else [g]):
@@ -270,7 +277,7 @@ class Case:
                     txns.append(x)
                 else:
                     docs.append(x)
-        txns = sorted(set(txns))[:limit_txns]
+        txns = sorted(list(dict.fromkeys(txns))[:limit_txns])
         out, seen = [], set()
         for x in sorted(set(docs)) + sorted(set(lists)) + txns:
             if x not in seen:
@@ -397,6 +404,10 @@ def resolve_payment(case, a, txn_id):
 
 # ---------------------------------------------------------------- suspicion signals (any one escalates)
 
+MULE_RX = re.compile(r"send (it|them|the money|the funds) on|pass (it|them|the money) on|forward (it|the money|the funds)|keep \d+ ?%|my (cut|commission) from|crypto (account|wallet)|payments? (assistant|agent|processor)|money transfer agent|transfer agent job", re.I)
+AVOID_RX = re.compile(r"exempts? (it|them|those|these)|bypass[^.\n]{0,40}(report|check|invoice|identi)|structuring (the |their |its )?(payments|deposits|transactions|amounts|cash)|breaking (down|up)|splitting|split (the |my )?(payments|deposits|amounts)|reporting (threshold|limit)|below (the )?(£?10,000|threshold|limit)|under (the )?(£?10,000|threshold|limit)|keeping (each|individual)\b|avoid (the )?(report|check|invoice)", re.I)
+
+
 def suspicion(c):
     chat = c.chat_text()
     first = c.name
@@ -421,11 +432,11 @@ def suspicion(c):
                             first, ", ".join(c.doc_ids(rpts)), gbp(sum(amts)), c.summary()),
                         c.ev(c.doc_ids(rpts), c.doc_ids(c.chats()), hits or c.alert_txn_ids))
 
-    if re.search(r"send (it|them|the money|the funds) on|pass (it|them|the money) on|forward (it|the money|the funds)|keep \d+ ?%|my (cut|commission|wages) from|crypto (account|wallet)|payments? (assistant|agent|processor)|money transfer agent|transfer agent job", chat):
+    if MULE_RX.search(chat):
         return Decision("ESC_MULE_ACTIVITY",
-                        "In support chat %s, %s says clients of a 'job' pay into the account and they send the money on, keeping a cut. "
-                        "The alerts show %s: the account moves other people's money for someone else." % (
-                            ", ".join(c.doc_ids(c.chats())), first, c.summary()),
+                        "In support chat %s, %s uses wording linked to moving money for other people: %s. "
+                        "The alerts show %s, so the account may be passing on money for someone else." % (
+                            ", ".join(c.doc_ids(c.chats())), first, phrases(MULE_RX, chat), c.summary()),
                         c.ev(c.doc_ids(c.chats()), c.alert_txn_ids))
 
     if re.search(r"invest(ing)? for (a few|some|other) (people|friends)|investing through (mine|my account)|money to invest for them|sent me money to invest|(using|use) my account (to|for) invest|on behalf of (my )?(friends|cousins|relatives)", chat):
@@ -437,12 +448,12 @@ def suspicion(c):
                             " and fund units were bought and sold back quickly to move it" if c.has("TM10") else ""),
                         c.ev(c.doc_ids(c.chats()), c.alert_txn_ids))
 
-    notes = [d for d in c.docs_of("staff_note") if re.search(
-        r"aggregat|exempt|breaking (down|up)|splitting|split (the |my )?(payments|deposits|amounts)|structur|reporting (threshold|limit)|below (the )?(£?10,000|threshold|limit)|under (the )?(£?10,000|threshold|limit)|keeping (each |individual )|avoid (the )?(report|check|invoice)", d["text"], re.I)]
+    notes = [d for d in c.docs_of("staff_note") if AVOID_RX.search(d["text"])]
     if notes:
         return Decision("ESC_STRUCTURING",
-                        "Staff note %s records the customer asking whether keeping amounts below the threshold or splitting them avoids reporting or invoice checks. "
-                        "With %s, the pattern looks deliberately split to stay under a limit." % (notes[0]["doc_id"], c.summary()),
+                        "Staff note %s has wording linked to keeping payments under a limit: %s. "
+                        "With %s, the amounts may be split on purpose to avoid reporting or checks." % (
+                            notes[0]["doc_id"], phrases(AVOID_RX, notes[0]["text"]), c.summary()),
                         c.ev(c.doc_ids(notes), c.alert_txn_ids))
 
     for d in c.docs_of("device_export"):
@@ -457,7 +468,7 @@ def suspicion(c):
                                 c.ev([d["doc_id"]], c.alert_txn_ids))
 
     dissolved = [d for d in c.docs_of("company_register_extract")
-                 if re.match(r"\s*dissolved", d["f"].get("status", "")) or (not d["f"].get("status") and re.search(r"\bstatus\b[^\n]*dissolved", d["text"], re.I))]
+                 if re.match(r"\s*dissolved", d["f"].get("status", ""), re.I) or (not d["f"].get("status") and re.search(r"\bstatus\b[^\n]*dissolved", d["text"], re.I))]
     if re.search(r"loan (provided by |i received from |given by )?(from )?a (friend|mate|pal)|from a (friend|mate)|friend (lent|loaned) me", chat) and (dissolved or c.has("TM02", "TM01")):
         payer = dissolved[0]["f"].get("company", "a company") if dissolved else "the payer"
         return Decision("ESC_UNEXPLAINED_FUNDS",
@@ -1101,18 +1112,23 @@ def finalise(c, d):
             "reason_code": d.code, "reason": reason, "evidence": ev}
 
 
+def assess(F, row):
+    """One output row. Never drops a case: one that throws, even on a bad date, escalates."""
+    try:
+        c = Case(F, row)
+        return finalise(c, decide(c))
+    except Exception as e:
+        ids = list(row.get("alert_ids") or [])
+        txns = sorted({t for a in ids for t in F.alerts.get(a, {}).get("transaction_ids") or [] if t in F.txns})
+        return {"case_id": row.get("case_id"), "alert_ids": ids, "verdict": "ESCALATE", "reason_code": "ESC_UNEXPLAINED_FUNDS",
+                "reason": "The case could not be fully assessed automatically (%s), so it goes to the MLRO for review. Alerts: %s." % (
+                    type(e).__name__, ", ".join(ids)),
+                "evidence": txns[:6] or [a for a in ids if a in F.alerts]}
+
+
 def run(folder_path, out_path):
     F = Folder(folder_path)
-    lines = []
-    for row in F.cases:
-        c = Case(F, row)
-        try:
-            d = decide(c)
-        except Exception as e:  # never drop a case: an unparsed case escalates (a missing line would too)
-            d = Decision("ESC_UNEXPLAINED_FUNDS",
-                         "The case could not be fully assessed automatically (%s), so it goes to the MLRO for review. Alerts: %s." % (
-                             type(e).__name__, ", ".join(row["alert_ids"])), [])
-        lines.append(json.dumps(finalise(c, d), ensure_ascii=False, sort_keys=False))
+    lines = [json.dumps(assess(F, row), ensure_ascii=False, sort_keys=False) for row in F.cases]
     with open(out_path, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(lines) + ("\n" if lines else ""))
 
